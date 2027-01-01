@@ -35,15 +35,12 @@ sourceSets {
 }
 
 configurations {
-    embedded {
-        canBeConsumed = false
-        canBeResolved = false
-    }
-    implementation.extendsFrom embedded
     pomDeps {
         extendsFrom configurations.thirdpartyRuntimeClasspath, configurations.shadow
     }
 }
+
+def celGroup = libraries.cel.runtime.get().module.group
 
 dependencies {
     thirdpartyImplementation project(':grpc-protobuf'),
@@ -62,10 +59,10 @@ dependencies {
             libraries.re2j,
             libraries.auto.value.annotations,
             libraries.protobuf.java.util
-    embedded(libraries.cel.runtime) {
+    implementation(libraries.cel.runtime) {
         exclude group: 'com.google.protobuf', module: 'protobuf-java'
     }
-    embedded(libraries.cel.protobuf) {
+    implementation(libraries.cel.protobuf) {
         exclude group: 'com.google.protobuf', module: 'protobuf-java'
     }
     def nettyDependency = implementation project(':grpc-netty')
@@ -94,7 +91,9 @@ dependencies {
     }
     testImplementation libraries.guava.testlib
 
-    shadow configurations.implementation.getDependencies().minus([nettyDependency])
+    shadow configurations.implementation.dependencies.findAll {
+        it != nettyDependency && it.group != celGroup
+    }
     shadow project(path: ':grpc-netty-shaded', configuration: 'shadow')
 
     signature (libraries.signature.java) {
@@ -131,42 +130,21 @@ dependencies {
     }
 }
 
-// Publish the dependencies of embedded modules which are not themselves embedded.
-// Keep the group selection identical to the filter used by shadowJar.
-def embeddedGroups = configurations.embedded.dependencies.collect { it.group } as Set
-def coordinateKey = { d -> d.group + ':' + d.name }
+// CEL is embedded in shadowJar. Publish only its dependencies crossing the shaded group boundary.
 configurations.shadow.dependencies.addAllLater(providers.provider {
-    // Keep dependencies already declared by gRPC at their existing POM coordinates.
-    def existing = (configurations.implementation.dependencies +
-            configurations.thirdpartyRuntimeClasspath.allDependencies).collect(coordinateKey) as Set
-    // Use the same resolved graph as shadowJar, including its version selection.
+    def declared = (configurations.implementation.dependencies +
+            configurations.thirdpartyRuntimeClasspath.allDependencies).collect { [it.group, it.name] } as Set
     def graph = configurations.runtimeClasspath.incoming.resolutionResult
-    def unresolved = graph.allDependencies.findAll {
-        it instanceof org.gradle.api.artifacts.result.UnresolvedDependencyResult
-    }
-    if (!unresolved.isEmpty()) {
-        throw new GradleException("Cannot determine dependencies of embedded modules",
-                unresolved.first().failure)
-    }
-
-    def required = [:]
-    graph.allComponents.findAll {
-        embeddedGroups.contains(it.moduleVersion?.group)
-    }.each { embeddedComponent ->
-        embeddedComponent.dependencies.findAll { dep ->
-            dep instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult &&
-                    !dep.constraint
-        }.each { dep ->
-            def v = dep.selected.moduleVersion
-            if (v != null && !embeddedGroups.contains(v.group) &&
-                    !existing.contains(coordinateKey(v))) {
-                required.put(coordinateKey(v), v)
-            }
-        }
-    }
-    required.values().sort { coordinateKey(it) }.collect { v ->
-        project.dependencies.create("${v.group}:${v.name}:${v.version}")
-    }
+    graph.allDependencies.findAll { it instanceof org.gradle.api.artifacts.result.UnresolvedDependencyResult }
+            .each { throw new GradleException("Cannot resolve dependencies of shaded CEL", it.failure) }
+    graph.allComponents.findAll { it.moduleVersion?.group == celGroup }
+            .collectMany { it.dependencies.toList() }
+            .findAll { it instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult && !it.constraint }
+            .collect { it.selected.moduleVersion }
+            .findAll { it != null && it.group != celGroup && !declared.contains([it.group, it.name]) }
+            .unique { [it.group, it.name] }
+            .sort { "${it.group}:${it.name}" }
+            .collect { project.dependencies.create("${it.group}:${it.name}:${it.version}") }
 })
 
 configureProtoCompilation()
@@ -237,9 +215,7 @@ tasks.named("shadowJar").configure {
     archiveClassifier = null
     dependencies {
         include(project(':grpc-xds'))
-        embeddedGroups.each { group ->
-            include(dependency("${group}:.*"))
-        }
+        include(dependency("${celGroup}:.*"))
     }
     // Relocated packages commonly need exclusions in jacocoTestReport and javadoc
     // Keep in sync with BUILD.bazel's JAR_JAR_RULES
@@ -317,7 +293,7 @@ def checkPublishedPom = tasks.register("checkPublishedPom") {
     doLast {
         def dependencies = new groovy.xml.XmlSlurper().parse(pomFile.get().asFile)
                 .dependencies.dependency
-        def leaked = dependencies.findAll { embeddedGroups.contains(it.groupId.text()) }
+        def leaked = dependencies.findAll { it.groupId.text() == celGroup }
         if (!leaked.isEmpty()) {
             throw new GradleException("Published POM exposes embedded dependencies: " +
                     leaked.collect { it.groupId.text() + ':' + it.artifactId.text() })
