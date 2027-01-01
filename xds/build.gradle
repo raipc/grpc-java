@@ -35,6 +35,11 @@ sourceSets {
 }
 
 configurations {
+    embedded {
+        canBeConsumed = false
+        canBeResolved = false
+    }
+    implementation.extendsFrom embedded
     pomDeps {
         extendsFrom configurations.thirdpartyRuntimeClasspath, configurations.shadow
     }
@@ -57,10 +62,10 @@ dependencies {
             libraries.re2j,
             libraries.auto.value.annotations,
             libraries.protobuf.java.util
-    implementation(libraries.cel.runtime) {
+    embedded(libraries.cel.runtime) {
         exclude group: 'com.google.protobuf', module: 'protobuf-java'
     }
-    implementation(libraries.cel.protobuf) {
+    embedded(libraries.cel.protobuf) {
         exclude group: 'com.google.protobuf', module: 'protobuf-java'
     }
     def nettyDependency = implementation project(':grpc-netty')
@@ -125,6 +130,44 @@ dependencies {
         }
     }
 }
+
+// Publish the dependencies of embedded modules which are not themselves embedded.
+// Keep the group selection identical to the filter used by shadowJar.
+def embeddedGroups = configurations.embedded.dependencies.collect { it.group } as Set
+def coordinateKey = { d -> d.group + ':' + d.name }
+configurations.shadow.dependencies.addAllLater(providers.provider {
+    // Keep dependencies already declared by gRPC at their existing POM coordinates.
+    def existing = (configurations.implementation.dependencies +
+            configurations.thirdpartyRuntimeClasspath.allDependencies).collect(coordinateKey) as Set
+    // Use the same resolved graph as shadowJar, including its version selection.
+    def graph = configurations.runtimeClasspath.incoming.resolutionResult
+    def unresolved = graph.allDependencies.findAll {
+        it instanceof org.gradle.api.artifacts.result.UnresolvedDependencyResult
+    }
+    if (!unresolved.isEmpty()) {
+        throw new GradleException("Cannot determine dependencies of embedded modules",
+                unresolved.first().failure)
+    }
+
+    def required = [:]
+    graph.allComponents.findAll {
+        embeddedGroups.contains(it.moduleVersion?.group)
+    }.each { embeddedComponent ->
+        embeddedComponent.dependencies.findAll { dep ->
+            dep instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult &&
+                    !dep.constraint
+        }.each { dep ->
+            def v = dep.selected.moduleVersion
+            if (v != null && !embeddedGroups.contains(v.group) &&
+                    !existing.contains(coordinateKey(v))) {
+                required.put(coordinateKey(v), v)
+            }
+        }
+    }
+    required.values().sort { coordinateKey(it) }.collect { v ->
+        project.dependencies.create("${v.group}:${v.name}:${v.version}")
+    }
+})
 
 configureProtoCompilation()
 
@@ -194,7 +237,9 @@ tasks.named("shadowJar").configure {
     archiveClassifier = null
     dependencies {
         include(project(':grpc-xds'))
-        include(dependency('dev.cel:.*'))
+        embeddedGroups.each { group ->
+            include(dependency("${group}:.*"))
+        }
     }
     // Relocated packages commonly need exclusions in jacocoTestReport and javadoc
     // Keep in sync with BUILD.bazel's JAR_JAR_RULES
@@ -262,4 +307,24 @@ publishing {
             }
         }
     }
+}
+
+// Check the generated Maven metadata, not the unshaded test classpath.
+def checkPublishedPom = tasks.register("checkPublishedPom") {
+    dependsOn tasks.named("generatePomFileForMavenPublication")
+    def pomFile = layout.buildDirectory.file("publications/maven/pom-default.xml")
+    inputs.file pomFile
+    doLast {
+        def dependencies = new groovy.xml.XmlSlurper().parse(pomFile.get().asFile)
+                .dependencies.dependency
+        def leaked = dependencies.findAll { embeddedGroups.contains(it.groupId.text()) }
+        if (!leaked.isEmpty()) {
+            throw new GradleException("Published POM exposes embedded dependencies: " +
+                    leaked.collect { it.groupId.text() + ':' + it.artifactId.text() })
+        }
+    }
+}
+
+tasks.named("check").configure {
+    dependsOn checkPublishedPom
 }
